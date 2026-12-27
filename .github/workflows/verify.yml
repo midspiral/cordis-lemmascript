@@ -4,32 +4,60 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LEMMASCRIPT_REF: main
+  LEMMASCRIPT_QUINT_REF: main
+  QUINT_VERSION: 0.32.0
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - name: Checkout cordis-lemmascript
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: cordis-lemmascript
 
       - name: Checkout LemmaScript
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: midspiral/LemmaScript
+          ref: ${{ env.LEMMASCRIPT_REF }}
           path: LemmaScript
 
       - name: Checkout lemmascript-quint
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: midspiral/lemmascript-quint
+          ref: ${{ env.LEMMASCRIPT_QUINT_REF }}
           path: lemmascript-quint
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "24"
+
+      - name: Setup .NET 8 (for Dafny)
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Dafny 4.11.0
+        uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: "4.11.0"
+
+      - name: Setup Java 21 (for Apalache / TLC)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
 
       - name: Install & build LemmaScript + lemmascript-quint + Quint
         run: |
@@ -37,17 +65,14 @@ jobs:
           npm --prefix LemmaScript run build
           npm --prefix lemmascript-quint ci
           npm --prefix lemmascript-quint run build
-          npm install -g @informalsystems/quint@0.32.0
-
-      - name: Install Dafny 4.11.0
-        uses: dafny-lang/setup-dafny@v2
-        with:
-          dafny-version: "4.11.0"
+          npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
 
       - name: Run full verification suite (typecheck, portable, dist, Dafny, Quint, core, MBT, witness)
         working-directory: cordis-lemmascript
-        run: npm run verify
+        run: |
+          npm run verify
+          git diff --exit-code -- src/kernel.contracts.qnt
 
-      - name: Run exhaustive TLC model checking + 3 TLC negative controls
+      - name: Run exhaustive TLC model checking + 4 TLC negative controls
         working-directory: cordis-lemmascript
         run: npm run verify:tlc

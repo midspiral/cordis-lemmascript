@@ -12,47 +12,52 @@ Unlike the reference `cordis` runtime — which relies on JS `Proxy` traps and l
 
 ## What Is Proved?
 
-- **Dafny (109 VCs, 0 errors, 0 assumes, 0 axioms)** verifies the actual executable kernel ([`src/kernel.ts`](src/kernel.ts) → [`proofs/src/kernel.dfy`](proofs/src/kernel.dfy)) plus [`proofs/spatiotemporal_laws.dfy`](proofs/spatiotemporal_laws.dfy) covering:
-  - **Paper Def 8, Def 46 & Thm 43:** exact left-inverse recovery, forward/forward, forward/inverse, and inverse/inverse commutativity, and permutation-invariant recovery for the tagged-entry table backing `createTaggedRegistry`.
+- **Dafny (109 VCs, 0 errors, 0 assumes, 0 axioms)** verifies the LemmaScript-translated value model of the pure kernel ([`src/kernel.ts`](src/kernel.ts) → [`proofs/src/kernel.dfy`](proofs/src/kernel.dfy), enforced additions-only via `lsc gen-check`) plus [`proofs/spatiotemporal_laws.dfy`](proofs/spatiotemporal_laws.dfy) covering:
+  - **Paper Def 8, Def 46 & Thm 43:** exact left-inverse recovery, forward/forward, forward/inverse, and inverse/inverse commutativity (under tag lookup `tableLookup`), and permutation-invariant recovery for the tagged-entry table backing `createTaggedRegistry`.
   - **Paper Thm 64 (Preservation):** `O-Insert` and `O-Remove` preserve registry well-formedness (`WellFormedRegistry`) and valid committed views `ω`.
   - **Paper Thm 70–71 (Spatial Composability):** dependent-before-provider unload ordering (`!isReliedUpon`), RCU task pinning (`activeTasks === 0`), loading finish/divert dichotomy, and frozen-realm `locateServiceWalk` (Alg 6).
   - **Paper Thm 73 (Progress):** under acyclic precedence `≺`, unloading chains never deadlock on the `¬relied_n` guard.
-  - **Async Effect Safety (Cordis PR `#353` & `#421`):** single teardown execution, shared waiting on in-flight teardowns, and blocking fiber unload until `countPendingEffects === 0`.
-- **Quint & Exhaustive TLC** check **7 global safety invariants** across a 4-fiber topology (`P1 → M2 → C3` in Realm 0 + isolated `P4` in Realm 1, tasks, and concurrent `#353` effect teardowns) over **249,536+ distinct states**, plus **4/4 negative controls caught** in both simulation and TLC (`bug_no_relied_guard`, `bug_353_teardown`, `bug_realm_leak`, `bug_double_teardown`).
-- **Live Model-Based Testing (`runQuintMBT`)** replays **60 adversarial Quint traces** directly against the real `Context` / `Fiber` runtime, observing fiber liveness, tasks, and pending effects directly from `ctx.inspectKernel()` (plus `fiber.isDisposed`, `disposeFn.disposed`, and live Algorithm 6 `ctx.require()` checks) with zero state repair.
-- **Proof-Carrying Coeffect Admission (`cordis-lemmascript/witness`)** mechanically verifies real TypeScript coeffects against immutable Paper Def 8 & Def 46 obligations via `lsc gen-check` + `dafny verify --verify-included-files`, and binds activation directly to live execution of the exact verified `sourceTs` (`createVerifiedCoeffectComponent`).
+  - **Effect-Lifecycle Guards (Cordis PR `#353` & `#421`):** kernel guards forbid starting a second teardown while one is in flight and block unload completion while `countPendingEffects > 0` (async `Promise` sharing and microtask barriers in `src/effects.ts` are checked by TLC, live MBT, and `test/core.test.ts`).
+- **Quint & Exhaustive TLC** check **7 global safety invariants** across a bounded 4-fiber topology (`P1 → M2 → C3` in Realm 0 + isolated `P4` in Realm 1, tasks, and concurrent `#353` effect teardowns) over **249,536 distinct states** (`1,677,825` generated, depth `38`, 0 errors), plus **4/4 negative controls caught** in both simulation and TLC (`bug_no_relied_guard`, `bug_353_teardown`, `bug_realm_leak`, `bug_double_teardown`).
+- **Live Model-Based Testing (`runQuintMBT`)** replays **60 adversarial Quint traces (1,740 steps)** directly against the real `Context` / `Fiber` runtime, observing fiber liveness, tasks, and pending effects directly from `ctx.inspectKernel()` (plus `fiber.isDisposed`, `disposeFn.disposed`, and live Algorithm 6 `ctx.require()` checks) with zero state repair.
+- **Proof-Carrying Coeffect Admission (`cordis-lemmascript/witness`)** mechanically verifies pure, value-oriented TypeScript coeffects against immutable Paper Def 8 & Def 46 obligations via `lsc gen-check` + `dafny verify --verify-included-files`, and binds activation directly to live execution of the exact verified `sourceTs` (`createVerifiedCoeffectComponent`, snapshotting structured-cloneable state and arguments via `structuredClone`).
 
-See [VERIFICATION.md](VERIFICATION.md) for the full evidence table and trust boundaries.
+See [VERIFICATION.md](VERIFICATION.md) for the full evidence table, the `values().find()` observational-equivalence caveat, and trust boundaries.
 
 ---
 
-## Using as a Library (From Source)
+## Quick Start
+
+Run the zero-dependency modular pipeline demo immediately with **Node.js 24+ only** (no sibling checkouts or `npm install` needed):
+
+```sh
+git clone https://github.com/midspiral/cordis-lemmascript
+cd cordis-lemmascript
+npm run example:app
+```
+
+To build `dist/` and run the core unit/regression suite (`test/core.test.ts`), the `npm run build` and `npm run test` scripts invoke TypeScript (`tsc`) from the sibling [`LemmaScript`](https://github.com/midspiral/LemmaScript) checkout (`LEMMASCRIPT_ROOT`, default `../LemmaScript`) so this repository keeps zero `node_modules` / `devDependencies`. If you already have TypeScript 5.8+ (`tsc`) on your `PATH`, you can run them standalone without cloning `LemmaScript`:
+
+```sh
+tsc -p tsconfig.lib.json && node --test test/core.test.ts
+```
+
+For the full formal suite (`verify:dafny`, `verify:quint`, `verify:tlc`, `test:mbt`, `test:witness`), also clone and build sibling checkouts of [`midspiral/LemmaScript`](https://github.com/midspiral/LemmaScript) and [`midspiral/lemmascript-quint`](https://github.com/midspiral/lemmascript-quint) alongside Dafny 4.11+, Quint 0.32+, and Java 21 (for TLC).
+
+---
+
+## Using as a Library
 
 `cordis-lemmascript` has **zero runtime dependencies** (`package.json` has no `dependencies` block). Its core entrypoint (`"."`) compiles cleanly with `"types": []` (`tsconfig.portable.json`) and runs in Node.js, Bun, Deno, browsers, and Cloudflare Workers.
 
-### 1. Add to your `package.json`
+### 1. Choosing an entrypoint (TypeScript source vs. compiled `dist/`)
 
-From a local sibling checkout:
+- **Bun, Deno, Vite, esbuild, and other TS bundlers** can import TypeScript source directly via `"cordis-lemmascript"` (`./src/index.ts`) from a local checkout (`"file:../cordis-lemmascript"`) or GitHub (`"github:midspiral/cordis-lemmascript"`).
+- **Node.js 24+:** Node's built-in type stripping intentionally [rejects direct `.ts` execution inside `node_modules/`](https://nodejs.org/docs/latest-v24.x/api/typescript.html). For plain Node.js, either:
+  - import `./src/index.ts` via a relative path outside `node_modules/`, **or**
+  - emit compiled ESM with `npm run build:lib` (or `tsc -p tsconfig.lib.json`) and import `"cordis-lemmascript/dist"` (and `"cordis-lemmascript/dist/witness"` for the optional Node witness gate).
 
-```json
-{
-  "dependencies": {
-    "cordis-lemmascript": "file:../cordis-lemmascript"
-  }
-}
-```
-
-Or directly from GitHub:
-
-```json
-{
-  "dependencies": {
-    "cordis-lemmascript": "github:midspiral/cordis-lemmascript"
-  }
-}
-```
-
-### 2. Import directly in TypeScript (Node 24+, Vite, Bun, Deno, esbuild)
+### 2. Core example
 
 ```ts
 import {
@@ -62,7 +67,7 @@ import {
   defineComponent,
   type GuardDecision,
   type TaggedRegistry,
-} from "cordis-lemmascript";
+} from "cordis-lemmascript"; // or "./dist/index.js" in plain Node.js
 
 interface Services {
   router: {
@@ -106,23 +111,38 @@ const routerFiber = ctx.use(
     },
   }),
 );
-const authFiber = ctx.use(
-  defineComponent<Services>({
-    name: "auth",
-    provides: ["auth"],
-    apply(c) {
-      c.provide("auth", {
-        canAccess: (_path, role) =>
-          role === "admin" ? { allow: true } : { allow: false, reason: "admin required" },
-      });
-    },
-  }),
-);
+
+const AuthV1 = defineComponent<Services>({
+  name: "auth-v1",
+  provides: ["auth"],
+  apply(c) {
+    c.provide("auth", {
+      canAccess: (_path, role) =>
+        role === "admin" ? { allow: true } : { allow: false, reason: "admin required" },
+    });
+  },
+});
+
+const AuthV2 = defineComponent<Services>({
+  name: "auth-v2",
+  provides: ["auth"],
+  apply(c) {
+    c.provide("auth", {
+      canAccess: (path, role) =>
+        role === "admin" && path.startsWith("/admin")
+          ? { allow: true }
+          : { allow: false, reason: "strict admin policy" },
+    });
+  },
+});
+
+const authFiber = ctx.use(AuthV1);
 
 await ctx.quiesce(); // AdminPlugin is now active!
 
 // Isolated staging realm for `"router"` — shares `"auth"`, zero route bleed
 const staging = ctx.isolate("router");
+staging.get("router"); // undefined (isolated from root's router)
 
 // Transactional replacement with automatic rollback on failure
 await ctx.replace(AuthV1, AuthV2);
@@ -132,15 +152,7 @@ await routerFiber.dispose();
 await authFiber.dispose();
 ```
 
-### 3. Plain Node.js ESM (compiled `dist/`)
-
-```sh
-npm run build:lib   # emits dist/index.js, dist/index.d.ts, dist/witness.js, dist/witness.d.ts
-```
-
-Then import `"cordis-lemmascript/dist"` (or `"cordis-lemmascript/dist/witness"` for the optional Node.js LemmaScript/Dafny admission gate).
-
-### 4. Optional Proof-Carrying Coeffect Admission (`cordis-lemmascript/witness`)
+### 3. Optional Proof-Carrying Coeffect Admission (`cordis-lemmascript/witness`)
 
 ```ts
 import { createVerifiedCoeffectComponent, createWitnessGate } from "cordis-lemmascript/witness";
@@ -190,7 +202,9 @@ TUTORIAL.md                    Hands-on walkthrough
 
 ## Commands
 
-Requires Node.js 24+ for direct TypeScript execution. Formal checks additionally require Dafny 4.11+, Quint 0.32+, and sibling checkouts of `../LemmaScript` and `../lemmascript-quint` (or `LEMMASCRIPT_ROOT` / `LEMMASCRIPT_QUINT_ROOT`).
+- `npm run example:app` requires **Node.js 24+ only**.
+- `npm run build` and `npm run test` invoke `tsc` from the sibling `../LemmaScript` checkout (`LEMMASCRIPT_ROOT`, default `../LemmaScript`); with `tsc` on `PATH`, you can run `tsc -p tsconfig.lib.json && node --test test/core.test.ts` directly.
+- Formal checks (`verify:*`, `test:mbt`, `test:witness`, `example:witness`) additionally require Dafny 4.11+, Quint 0.32+, Java 21 (for TLC), and built sibling checkouts of `../LemmaScript` and `../lemmascript-quint` (or `LEMMASCRIPT_ROOT` / `LEMMASCRIPT_QUINT_ROOT`).
 
 ```sh
 npm run build            # Strict typecheck + portable (`types: []`) check + emit dist/
