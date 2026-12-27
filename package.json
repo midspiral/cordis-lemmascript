@@ -1,0 +1,54 @@
+{
+  "name": "cordis-lemmascript",
+  "version": "0.1.0",
+  "description": "A formally verified, zero-dependency spatiotemporal composability library in TypeScript, built from the Cordis calculus (arXiv:2608.25512) with LemmaScript, Dafny, and Quint.",
+  "license": "MIT",
+  "type": "module",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./witness": {
+      "types": "./src/witness.ts",
+      "default": "./src/witness.ts"
+    },
+    "./dist": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dist/witness": {
+      "types": "./dist/witness.d.ts",
+      "default": "./dist/witness.js"
+    }
+  },
+  "files": [
+    "src/index.ts",
+    "src/kernel.ts",
+    "src/effects.ts",
+    "src/events.ts",
+    "src/coeffect.ts",
+    "src/context.ts",
+    "src/witness.ts",
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "node scripts/verify.mjs typecheck",
+    "build:lib": "node scripts/verify.mjs build-lib",
+    "build": "npm run typecheck && npm run build:lib",
+    "verify:dafny": "node scripts/verify.mjs dafny",
+    "verify:quint": "node scripts/verify.mjs quint",
+    "verify:tlc": "node scripts/verify.mjs tlc",
+    "verify:mutate": "node scripts/verify.mjs mutate",
+    "test": "node scripts/verify.mjs test",
+    "test:mbt": "node scripts/verify.mjs mbt",
+    "test:witness": "node scripts/verify.mjs witness",
+    "example:app": "node examples/plugin-app.ts",
+    "example:witness": "node examples/witness-coeffects.ts",
+    "verify": "node scripts/verify.mjs all",
+    "verify:all": "node scripts/verify.mjs all-tlc"
+  }
+}

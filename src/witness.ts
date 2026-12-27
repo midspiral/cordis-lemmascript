@@ -1,0 +1,304 @@
+/**
+ * Proof-Carrying Coeffect Witness Gate (`cordis-lemmascript/witness`).
+ *
+ * Restores the two formal proof witnesses that Cordis's runtime leaves unchecked
+ * (Paper §5.1.1, p. 59):
+ *   1. Paper Def 8 (Revertibility): `ObsEquiv(undoOp(applyOp(s, x), x), s)`
+ *   2. Paper Def 46 (Commutativity up to `≃_k`):
+ *        - Forward–Forward:  `ObsEquiv(applyOp(applyOp(s, x), y), applyOp(applyOp(s, y), x))`
+ *        - Forward–Inverse:  `ObsEquiv(undoOp(applyOp(s, x), y), applyOp(undoOp(s, y), x))`
+ *        - Inverse–Inverse:  `ObsEquiv(undoOp(undoOp(s, x), y), undoOp(undoOp(s, y), x))`
+ *
+ * Node.js-only subpath export (`"cordis-lemmascript/witness"`), keeping the core library
+ * (`"cordis-lemmascript"`) 100% zero-dependency and portable to browsers/Workers.
+ */
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type { AdmissionGate, AdmissionVerdict } from "./context.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "..");
+
+export interface WitnessCandidate {
+  /** Candidate identifier (for diagnostics). */
+  readonly id: string;
+  /** Pure LemmaScript TypeScript source defining `canApply`, `applyOp`, `undoOp`, `observe`, `distinctOps`. */
+  readonly sourceTs: string;
+  /** Additions-only Dafny proof discharging `Prove_Def8_Revertible` and `Prove_Def46_*`. */
+  readonly proofDfy: string;
+}
+
+export interface WitnessVerifyOptions {
+  /** Path to LemmaScript CLI (`lsc.js`). Defaults to sibling `../LemmaScript/tools/dist/lsc.js`. */
+  lscPath?: string;
+  /** Path to `dafny` binary. Defaults to `DAFNY_BIN` or `command -v dafny`. */
+  dafnyBin?: string;
+  /** Per-check Dafny verification time limit in seconds (default `25`). */
+  timeLimitSeconds?: number;
+  /** Optional custom obligation Dafny file content (defaults to Paper Def 8 + Def 46 harness). */
+  obligationDfy?: string;
+}
+
+export interface WitnessVerifyResult {
+  readonly ok: boolean;
+  readonly stage: "verified" | "audit_ts" | "audit_dfy" | "lsc_gen" | "lsc_gen_check" | "dafny_verify";
+  readonly elapsedMs: number;
+  readonly reason?: string;
+  readonly output?: string;
+}
+
+/**
+ * Immutable host proof obligation harness (Paper Def 8, Def 31, Def 46).
+ *
+ * Observational equivalence `HostObsEquiv` is defined strictly by the host in terms of
+ * `observe(s, q)` (Paper Def 31) so a candidate cannot weaken equivalence to `true`.
+ */
+export const DEFAULT_COEFFECT_OBLIGATION_DFY = `// Immutable Host Proof Obligations — Paper Def 8 (Revertibility) & Def 46 (Commutativity)
+// Included candidate must supply:
+//   - types: CoeffectState, CoeffectArg (and int queries)
+//   - functions: canApply, applyOp, undoOp, observe, distinctOps
+//   - proof lemmas: Prove_Def8_Revertible, Prove_Def46_ForwardCommute,
+//                   Prove_Def46_ForwardInverseCommute, Prove_Def46_InverseCommute
+
+include "candidate.dfy"
+
+ghost predicate HostObsEquiv(a: CoeffectState, b: CoeffectState)
+{
+  forall q: int :: observe(a, q) == observe(b, q)
+}
+
+lemma HostObligation_Def8_Revertible(s: CoeffectState, x: CoeffectArg)
+  requires canApply(s, x)
+  ensures HostObsEquiv(undoOp(applyOp(s, x), x), s)
+{
+  Prove_Def8_Revertible(s, x);
+}
+
+lemma HostObligation_Def46_ForwardCommute(s: CoeffectState, x: CoeffectArg, y: CoeffectArg)
+  requires distinctOps(x, y)
+  requires canApply(s, x) && canApply(s, y)
+  requires canApply(applyOp(s, x), y) && canApply(applyOp(s, y), x)
+  ensures HostObsEquiv(applyOp(applyOp(s, x), y), applyOp(applyOp(s, y), x))
+{
+  Prove_Def46_ForwardCommute(s, x, y);
+}
+
+lemma HostObligation_Def46_ForwardInverseCommute(s: CoeffectState, x: CoeffectArg, y: CoeffectArg)
+  requires distinctOps(x, y)
+  requires canApply(s, x)
+  requires canApply(undoOp(s, y), x)
+  ensures HostObsEquiv(undoOp(applyOp(s, x), y), applyOp(undoOp(s, y), x))
+{
+  Prove_Def46_ForwardInverseCommute(s, x, y);
+}
+
+lemma HostObligation_Def46_InverseCommute(s: CoeffectState, x: CoeffectArg, y: CoeffectArg)
+  requires distinctOps(x, y)
+  ensures HostObsEquiv(undoOp(undoOp(s, x), y), undoOp(undoOp(s, y), x))
+{
+  Prove_Def46_InverseCommute(s, x, y);
+}
+`;
+
+function resolveLscPath(custom?: string): string {
+  if (custom) return custom;
+  if (process.env.LEMMASCRIPT_LSC) return process.env.LEMMASCRIPT_LSC;
+  const lsRoot = process.env.LEMMASCRIPT_ROOT ?? resolve(REPO_ROOT, "../LemmaScript");
+  return resolve(lsRoot, "tools/dist/lsc.js");
+}
+
+function resolveDafnyBin(custom?: string): string {
+  if (custom) return custom;
+  if (process.env.DAFNY_BIN) return process.env.DAFNY_BIN;
+  const r = spawnSync("/bin/sh", ["-c", "command -v dafny"], { encoding: "utf8" });
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : "dafny";
+}
+
+function stripLineComments(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.replace(/\/\/.*$/, ""))
+    .join("\n");
+}
+
+/** Static audit ensuring candidate TypeScript contains no LemmaScript trust escapes or impure host I/O. */
+export function auditCandidateTs(sourceTs: string): string | null {
+  if (/\/\/@\s*(assume|extern|skip|havoc|impure|autohavoc|type)\b/.test(sourceTs)) {
+    return "Forbidden LemmaScript trust-escape annotation in candidate TypeScript";
+  }
+  const code = stripLineComments(sourceTs);
+  for (const [pat, label] of [
+    [/\bimport\b/, "import"],
+    [/\brequire\s*\(/, "require()"],
+    [/\b(eval|Function)\b/, "eval/Function"],
+    [/\b(process|globalThis|fetch|Math\.random|Date)\b/, "ambient/impure API"],
+  ] as const) {
+    if (pat.test(code)) {
+      return `Forbidden construct in pure coeffect candidate: ${label}`;
+    }
+  }
+  return null;
+}
+
+/** Static zero-axiom audit ensuring candidate Dafny proof uses no `assume`, `axiom`, `:verify false`, or host-symbol redefinition. */
+export function auditCandidateDfy(proofDfy: string): string | null {
+  const code = stripLineComments(proofDfy);
+  for (const [pat, label] of [
+    [/\bassume\b/, "assume"],
+    [/\baxiom\b/, "axiom"],
+    [/\{:verify\s+false\}/, "{:verify false}"],
+    [/\{:extern\b/, "{:extern}"],
+    [/\binclude\b/, "include"],
+    [/\b(predicate|function|lemma|method)\s+Host(ObsEquiv|Obligation_)/, "redefining Host obligation symbol"],
+  ] as const) {
+    if (pat.test(code)) {
+      return `Forbidden Dafny construct in candidate proof: ${label}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Mechanically verify a candidate coeffect against the immutable Paper Def 8 & Def 46
+ * host obligations via LemmaScript (`lsc gen` + `lsc gen-check`) and `dafny verify --verify-included-files`.
+ */
+export function verifyCoeffectWitness(
+  candidate: WitnessCandidate,
+  options: WitnessVerifyOptions = {},
+): WitnessVerifyResult {
+  const start = Date.now();
+  const tsErr = auditCandidateTs(candidate.sourceTs);
+  if (tsErr) {
+    return { ok: false, stage: "audit_ts", elapsedMs: Date.now() - start, reason: tsErr };
+  }
+  const dfyErr = auditCandidateDfy(candidate.proofDfy);
+  if (dfyErr) {
+    return { ok: false, stage: "audit_dfy", elapsedMs: Date.now() - start, reason: dfyErr };
+  }
+
+  const lsc = resolveLscPath(options.lscPath);
+  const dafny = resolveDafnyBin(options.dafnyBin);
+  const timeLimit = options.timeLimitSeconds ?? 25;
+  const obligation = options.obligationDfy ?? DEFAULT_COEFFECT_OBLIGATION_DFY;
+
+  const workDir = mkdtempSync(join(tmpdir(), "cordis-witness-"));
+  try {
+    const tsFile = join(workDir, "candidate.ts");
+    const dfyFile = join(workDir, "candidate.dfy");
+    const oblFile = join(workDir, "obligation.dfy");
+
+    writeFileSync(tsFile, candidate.sourceTs, "utf8");
+    writeFileSync(oblFile, obligation, "utf8");
+
+    // 1. Generate Dafny from exact candidate TypeScript
+    const gen = spawnSync("node", [lsc, "gen", "--backend=dafny", tsFile], {
+      cwd: workDir,
+      encoding: "utf8",
+    });
+    if (gen.status !== 0) {
+      const out = `${gen.stdout ?? ""}\n${gen.stderr ?? ""}`.trim();
+      return {
+        ok: false,
+        stage: "lsc_gen",
+        elapsedMs: Date.now() - start,
+        reason: `[lsc_gen] ${out.split("\n").find((l) => /ERROR:|error/i.test(l)) ?? out.split("\n")[0] ?? "LemmaScript generation failed"}`,
+        output: out,
+      };
+    }
+
+    // Support either full additions-only `.dfy` files or concise proof-additions-only snippets
+    const generated = readFileSync(join(workDir, "candidate.dfy.gen"), "utf8");
+    const fullDfy = candidate.proofDfy.trimStart().startsWith("// Generated by lsc")
+      ? candidate.proofDfy
+      : `${generated}\n${candidate.proofDfy}\n`;
+    writeFileSync(dfyFile, fullDfy, "utf8");
+
+    // 2. Enforce additions-only proof correspondence (`lsc gen-check`)
+    const check = spawnSync("node", [lsc, "gen-check", "--backend=dafny", tsFile], {
+      cwd: workDir,
+      encoding: "utf8",
+    });
+    if (check.status !== 0) {
+      const out = `${check.stdout ?? ""}\n${check.stderr ?? ""}`.trim();
+      return {
+        ok: false,
+        stage: "lsc_gen_check",
+        elapsedMs: Date.now() - start,
+        reason: `[lsc_gen_check] ${out.split("\n").find((l) => /ERROR:|fail|mismatch|diverge/i.test(l)) ?? out.split("\n")[0] ?? "Proof diverged from generated TypeScript"}`,
+        output: out,
+      };
+    }
+
+    // 3. Verify BOTH candidate.dfy AND obligation.dfy (`--verify-included-files`!)
+    const dafnyArgs = [
+      "verify",
+      "--verify-included-files",
+      "--verification-time-limit",
+      String(timeLimit),
+    ];
+    if (process.env.DAFNY_SOLVER_PATH) {
+      dafnyArgs.push("--solver-path", process.env.DAFNY_SOLVER_PATH);
+    }
+    dafnyArgs.push(oblFile);
+
+    const ver = spawnSync(dafny, dafnyArgs, {
+      cwd: workDir,
+      encoding: "utf8",
+    });
+    const out = `${ver.stdout ?? ""}\n${ver.stderr ?? ""}`.trim();
+    if (ver.status !== 0) {
+      const firstErr =
+        out
+          .split("\n")
+          .find((l) => /Error:|could not be proved|assertion might not hold|timed out/i.test(l)) ??
+        out.split("\n")[0] ??
+        "Dafny verification failed";
+      return {
+        ok: false,
+        stage: "dafny_verify",
+        elapsedMs: Date.now() - start,
+        reason: `[dafny_verify] ${firstErr.trim()}`,
+        output: out,
+      };
+    }
+
+    return {
+      ok: true,
+      stage: "verified",
+      elapsedMs: Date.now() - start,
+      output: out,
+    };
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Helper adapter returning an `AdmissionGate` suitable for `ctx.replace(oldComp, newComp, { gate })`.
+ * Any component carrying a `witness?: WitnessCandidate` property must pass LemmaScript + Dafny
+ * verification of Paper Def 8 (revertibility) and Def 46 (commutativity) before activating.
+ */
+export function createWitnessGate(
+  options: WitnessVerifyOptions = {},
+): AdmissionGate<unknown> {
+  return (candidate: unknown): AdmissionVerdict => {
+    const w =
+      candidate && (typeof candidate === "object" || typeof candidate === "function") && "witness" in candidate
+        ? (candidate as { witness?: WitnessCandidate }).witness
+        : undefined;
+    if (!w) {
+      return { ok: false, reason: "Missing proof-carrying witness metadata on component" };
+    }
+    const res = verifyCoeffectWitness(w, options);
+    if (!res.ok) {
+      return { ok: false, reason: res.reason ?? `Witness check failed at ${res.stage}` };
+    }
+    return { ok: true, details: `Verified Def 8 & Def 46 in ${res.elapsedMs}ms` };
+  };
+}

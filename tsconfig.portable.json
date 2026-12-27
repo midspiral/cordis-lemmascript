@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": [],
+    "typeRoots": []
+  },
+  "include": [
+    "src/index.ts",
+    "src/kernel.ts",
+    "src/effects.ts",
+    "src/coeffect.ts",
+    "src/events.ts",
+    "src/context.ts"
+  ]
+}

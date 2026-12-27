@@ -1,0 +1,53 @@
+name: Verify cordis-lemmascript
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout cordis-lemmascript
+        uses: actions/checkout@v4
+        with:
+          path: cordis-lemmascript
+
+      - name: Checkout LemmaScript
+        uses: actions/checkout@v4
+        with:
+          repository: midspiral/LemmaScript
+          path: LemmaScript
+
+      - name: Checkout lemmascript-quint
+        uses: actions/checkout@v4
+        with:
+          repository: midspiral/lemmascript-quint
+          path: lemmascript-quint
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install & build LemmaScript + lemmascript-quint + Quint
+        run: |
+          npm --prefix LemmaScript ci
+          npm --prefix LemmaScript run build
+          npm --prefix lemmascript-quint ci
+          npm --prefix lemmascript-quint run build
+          npm install -g @informalsystems/quint@0.32.0
+
+      - name: Install Dafny 4.11.0
+        uses: dafny-lang/setup-dafny@v2
+        with:
+          dafny-version: "4.11.0"
+
+      - name: Run full verification suite (typecheck, portable, dist, Dafny, Quint, core, MBT, witness)
+        working-directory: cordis-lemmascript
+        run: npm run verify
+
+      - name: Run exhaustive TLC model checking + 3 TLC negative controls
+        working-directory: cordis-lemmascript
+        run: npm run verify:tlc

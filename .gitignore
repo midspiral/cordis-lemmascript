@@ -1,0 +1,6 @@
+node_modules/
+dist/
+_apalache-out/
+.DS_Store
+*.log
+*.dfy.gen
