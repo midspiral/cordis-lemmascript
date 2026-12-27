@@ -38,20 +38,16 @@ jobs:
           ref: ${{ env.LEMMASCRIPT_QUINT_REF }}
           path: lemmascript-quint
 
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-
-      - name: Setup .NET 8 (for Dafny)
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: "8.0.x"
-
       - name: Setup Dafny 4.11.0
         uses: dafny-lang/setup-dafny-action@v1
         with:
           dafny-version: "4.11.0"
+
+      # Must run AFTER setup-dafny-action, which internally installs Node 16 onto PATH.
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
 
       - name: Setup Java 21 (for Apalache / TLC)
         uses: actions/setup-java@v5
@@ -61,6 +57,9 @@ jobs:
 
       - name: Install & build LemmaScript + lemmascript-quint + Quint
         run: |
+          node --version
+          dafny --version
+          java -version
           npm --prefix LemmaScript ci
           npm --prefix LemmaScript run build
           npm --prefix lemmascript-quint ci
