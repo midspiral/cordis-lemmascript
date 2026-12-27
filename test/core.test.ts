@@ -623,11 +623,12 @@ test("10. Transactional `ctx.replace()` gate rejection, rollback on failure, and
 });
 
 test("11. Compiled `dist/index.js` plain Node ESM export smoke test", async () => {
-  const dist = await import("../dist/index.js");
-  const ctx = new dist.Context();
+  const distUrl = new URL("../dist/index.js", import.meta.url).href;
+  const dist = (await import(distUrl)) as typeof import("../src/index.ts");
+  const ctx = new dist.Context<{ hello: string }>();
   ctx.provide("hello", "world");
   let seen = "";
-  ctx.inject(["hello"], (_c: unknown, d: { hello: string }) => {
+  ctx.inject(["hello"], (_c, d) => {
     seen = d.hello;
   });
   await ctx.quiesce();

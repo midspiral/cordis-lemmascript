@@ -36,7 +36,7 @@ cd cordis-lemmascript
 npm run example:app
 ```
 
-To build `dist/` and run the core unit/regression suite (`test/core.test.ts`), the `npm run build` and `npm run test` scripts invoke TypeScript (`tsc`) from the sibling [`LemmaScript`](https://github.com/midspiral/LemmaScript) checkout (`LEMMASCRIPT_ROOT`, default `../LemmaScript`) so this repository keeps zero `node_modules` / `devDependencies`. If you already have TypeScript 5.8+ (`tsc`) on your `PATH`, you can run them standalone without cloning `LemmaScript`:
+To build `dist/` and run the core unit/regression suite (`test/core.test.ts`), the `npm run build` and `npm run test` scripts invoke TypeScript (`tsc`) and `@types/node` (for `src/witness.ts`) from the sibling [`LemmaScript`](https://github.com/midspiral/LemmaScript) checkout (`LEMMASCRIPT_ROOT`, default `../LemmaScript`) so this repository keeps zero `node_modules` / `devDependencies`. If you have TypeScript 5.8+ (`tsc`) and `@types/node` installed locally (under `./node_modules/@types`), you can run them standalone without cloning `LemmaScript`:
 
 ```sh
 tsc -p tsconfig.lib.json && node --test test/core.test.ts
@@ -203,7 +203,7 @@ TUTORIAL.md                    Hands-on walkthrough
 ## Commands
 
 - `npm run example:app` requires **Node.js 24+ only**.
-- `npm run build` and `npm run test` invoke `tsc` from the sibling `../LemmaScript` checkout (`LEMMASCRIPT_ROOT`, default `../LemmaScript`); with `tsc` on `PATH`, you can run `tsc -p tsconfig.lib.json && node --test test/core.test.ts` directly.
+- `npm run build` and `npm run test` invoke `tsc` (and `@types/node` for `src/witness.ts`) from the sibling `../LemmaScript` checkout (`LEMMASCRIPT_ROOT`, default `../LemmaScript`); with TypeScript 5.8+ and `@types/node` installed locally, you can run `tsc -p tsconfig.lib.json && node --test test/core.test.ts` directly.
 - Formal checks (`verify:*`, `test:mbt`, `test:witness`, `example:witness`) additionally require Dafny 4.11+, Quint 0.32+, Java 21 (for TLC), and built sibling checkouts of `../LemmaScript` and `../lemmascript-quint` (or `LEMMASCRIPT_ROOT` / `LEMMASCRIPT_QUINT_ROOT`).
 
 ```sh
