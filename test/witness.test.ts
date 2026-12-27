@@ -10,12 +10,13 @@ import {
   TAGGED_TABLE_CANDIDATE,
   runWitnessDemo,
 } from "../examples/witness-coeffects.ts";
-import { Context } from "../src/index.ts";
+import { Context, defineComponent } from "../src/index.ts";
 import {
   auditCandidateDfy,
   auditCandidateTs,
   createVerifiedCoeffectComponent,
   verifyCoeffectWitness,
+  type VerifiedCoeffectRuntime,
 } from "../src/witness.ts";
 
 test("Witness static audits reject trust escapes, ambient I/O, axioms, and host-symbol redefinition", () => {
@@ -83,6 +84,94 @@ test("Proof-Carrying Coeffect Witnesses (Paper p. 29 + Def 8 + Def 46) via real 
   });
   const f = ctx.use(unapproved);
   await assert.rejects(() => f.ready(), /Refusing to execute unverified coeffect/);
+  await ctx.dispose();
+});
+
+test("Verified coeffect runtime snapshots initial state, arguments, and returned state", async () => {
+  type TableState = { entries: Array<{ tag: number; val: number }> };
+  type TableArg = { tag: number; val: number };
+  interface StoreServices {
+    store: VerifiedCoeffectRuntime<TableState, TableArg>;
+  }
+
+  const initial: TableState = { entries: [] };
+  const ctx = new Context<StoreServices>();
+  const storeComp = createVerifiedCoeffectComponent<StoreServices, "store", TableState, TableArg>({
+    key: "store",
+    candidate: TAGGED_TABLE_CANDIDATE,
+    initState: () => initial,
+    requireGateApproval: false,
+  });
+
+  const storeFiber = ctx.use(storeComp);
+  await storeFiber.ready();
+  const store = ctx.require("store");
+
+  // Mutating caller-retained initial state must not affect internal coeffect state
+  initial.entries.push({ tag: 999, val: 999 });
+  assert.equal(store.observe(999), -1);
+  assert.equal(store.getState().entries.length, 0);
+
+  // Exact regression: A registers tag 101, caller mutates argA.tag -> 202, B registers 202,
+  // A unloads (must remove 101, NOT B's 202), B unloads (must leave table empty).
+  const argA: TableArg = { tag: 101, val: 42 };
+  const argB: TableArg = { tag: 202, val: 99 };
+
+  const fiberA = ctx.use(
+    defineComponent<StoreServices, readonly ["store"]>({
+      name: "consumer-A",
+      inject: ["store"],
+      apply(c, deps) {
+        deps.store.apply(c, argA);
+      },
+    }),
+  );
+  await fiberA.ready();
+  assert.equal(store.observe(101), 42);
+
+  // Mutate A's argument object AND mutate getState()'s returned snapshot
+  argA.tag = 202;
+  argA.val = 0;
+  const leaked = store.getState();
+  leaked.entries[0]!.tag = 777;
+  leaked.entries.push({ tag: 888, val: 888 });
+  assert.equal(store.observe(101), 42);
+  assert.equal(store.observe(777), -1);
+  assert.equal(store.observe(888), -1);
+  assert.equal(store.getState().entries.length, 1);
+
+  const fiberB = ctx.use(
+    defineComponent<StoreServices, readonly ["store"]>({
+      name: "consumer-B",
+      inject: ["store"],
+      apply(c, deps) {
+        deps.store.apply(c, argB);
+      },
+    }),
+  );
+  await fiberB.ready();
+  assert.equal(store.observe(101), 42);
+  assert.equal(store.observe(202), 99);
+
+  // Unload A: must revert tag 101 and preserve B's tag 202
+  await fiberA.dispose();
+  assert.equal(store.observe(101), -1);
+  assert.equal(store.observe(202), 99);
+  assert.equal(store.getState().entries.length, 1);
+
+  // Unload B: must revert tag 202 and leave nothing behind
+  await fiberB.dispose();
+  assert.equal(store.observe(101), -1);
+  assert.equal(store.observe(202), -1);
+  assert.equal(store.getState().entries.length, 0);
+
+  // Non-cloneable arguments are rejected cleanly before mutating state
+  assert.throws(
+    () => store.apply(ctx, { tag: 303, val: (() => 1) as unknown as number }),
+    /structured-cloneable/,
+  );
+  assert.equal(store.getState().entries.length, 0);
+
   await ctx.dispose();
 });
 

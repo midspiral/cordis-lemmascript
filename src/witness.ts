@@ -327,6 +327,17 @@ export async function loadVerifiedCoeffectModule<S = unknown, A = unknown>(
 
 const kVerifiedSourceHash = Symbol("cordis.verifiedSourceHash");
 
+function snapshotValue<T>(value: T, label: string): T {
+  try {
+    return structuredClone(value);
+  } catch (err) {
+    throw new Error(
+      `Verified coeffect ${label} must be structured-cloneable plain data: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+}
+
 export interface VerifiedCoeffectComponentOptions<
   Services extends ServiceMap,
   K extends keyof Services & string,
@@ -373,21 +384,28 @@ export function createVerifiedCoeffectComponent<
         );
       }
       const mod = await loadVerifiedCoeffectModule<S, A>(frozenCandidate.sourceTs);
-      let state: S = options.initState();
+      let state: S = snapshotValue(options.initState(), "initial state");
 
       const runtime: VerifiedCoeffectRuntime<S, A> = {
         id: frozenCandidate.id,
         sourceHash,
-        getState: () => state,
-        observe: (q: number) => mod.observe(state, q),
+        getState: () => snapshotValue(state, "state"),
+        observe: (q: number) => mod.observe(snapshotValue(state, "state"), q),
         apply(callerCtx: EffectfulContext, arg: A): AsyncDisposable {
+          const argSnapshot = snapshotValue(arg, "argument");
           return callerCtx.effect(() => {
-            if (!mod.canApply(state, arg)) {
+            if (!mod.canApply(snapshotValue(state, "state"), snapshotValue(argSnapshot, "argument"))) {
               throw new Error(`Coeffect "${frozenCandidate.id}" precondition canApply failed`);
             }
-            state = mod.applyOp(state, arg);
+            state = snapshotValue(
+              mod.applyOp(snapshotValue(state, "state"), snapshotValue(argSnapshot, "argument")),
+              "returned state",
+            );
             return () => {
-              state = mod.undoOp(state, arg);
+              state = snapshotValue(
+                mod.undoOp(snapshotValue(state, "state"), snapshotValue(argSnapshot, "argument")),
+                "returned state",
+              );
             };
           }, `verified-coeffect:${frozenCandidate.id}.apply`);
         },
