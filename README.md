@@ -18,9 +18,9 @@ Unlike the reference `cordis` runtime — which relies on JS `Proxy` traps and l
   - **Paper Thm 70–71 (Spatial Composability):** dependent-before-provider unload ordering (`!isReliedUpon`), RCU task pinning (`activeTasks === 0`), loading finish/divert dichotomy, and frozen-realm `locateServiceWalk` (Alg 6).
   - **Paper Thm 73 (Progress):** under acyclic precedence `≺`, unloading chains never deadlock on the `¬relied_n` guard.
   - **Async Effect Safety (Cordis PR `#353` & `#421`):** single teardown execution, shared waiting on in-flight teardowns, and blocking fiber unload until `countPendingEffects === 0`.
-- **Quint & Exhaustive TLC** check **7 global safety invariants** across a 4-fiber topology (`P1 → M2 → C3` in Realm 0 + isolated `P4` in Realm 1, tasks, and concurrent `#353` effect teardowns) over **1,677,825 generated / 249,536 distinct states** (depth 38, 0 errors), plus **3/3 negative controls caught** in both simulation and TLC (`bug_no_relied_guard`, `bug_353_teardown`, `bug_realm_leak`).
-- **Live Model-Based Testing (`runQuintMBT`)** replays **60 adversarial Quint traces** directly against the real `Context` / `Fiber` runtime with live Algorithm 6 `ctx.require()` checks, async `#353` teardowns, and pinned `fiber.task()` calls — zero state repair.
-- **Proof-Carrying Coeffect Admission (`cordis-lemmascript/witness`)** mechanically verifies real TypeScript coeffects against immutable Paper Def 8 & Def 46 obligations via `lsc gen-check` + `dafny verify --verify-included-files`.
+- **Quint & Exhaustive TLC** check **7 global safety invariants** across a 4-fiber topology (`P1 → M2 → C3` in Realm 0 + isolated `P4` in Realm 1, tasks, and concurrent `#353` effect teardowns) over **249,536+ distinct states**, plus **4/4 negative controls caught** in both simulation and TLC (`bug_no_relied_guard`, `bug_353_teardown`, `bug_realm_leak`, `bug_double_teardown`).
+- **Live Model-Based Testing (`runQuintMBT`)** replays **60 adversarial Quint traces** directly against the real `Context` / `Fiber` runtime, observing fiber liveness, tasks, and pending effects directly from `ctx.inspectKernel()` (plus `fiber.isDisposed`, `disposeFn.disposed`, and live Algorithm 6 `ctx.require()` checks) with zero state repair.
+- **Proof-Carrying Coeffect Admission (`cordis-lemmascript/witness`)** mechanically verifies real TypeScript coeffects against immutable Paper Def 8 & Def 46 obligations via `lsc gen-check` + `dafny verify --verify-included-files`, and binds activation directly to live execution of the exact verified `sourceTs` (`createVerifiedCoeffectComponent`).
 
 See [VERIFICATION.md](VERIFICATION.md) for the full evidence table and trust boundaries.
 
@@ -143,12 +143,17 @@ Then import `"cordis-lemmascript/dist"` (or `"cordis-lemmascript/dist/witness"` 
 ### 4. Optional Proof-Carrying Coeffect Admission (`cordis-lemmascript/witness`)
 
 ```ts
-import { createWitnessGate } from "cordis-lemmascript/witness";
+import { createVerifiedCoeffectComponent, createWitnessGate } from "cordis-lemmascript/witness";
 
 const gate = createWitnessGate();
 // Mechanically checks Paper Def 8 (revertibility) & Def 46 (commutativity) via LemmaScript + Dafny
-// BEFORE touching any live fiber:
-const result = await ctx.replace(CurrentStore, CandidateStore, { gate });
+// BEFORE touching any live fiber, and binds execution directly to the exact verified TypeScript:
+const nextStore = createVerifiedCoeffectComponent({
+  key: "store",
+  candidate: TAGGED_TABLE_CANDIDATE,
+  initState: () => ({ entries: [] }),
+});
+const result = await ctx.replace(CurrentStore, nextStore, { gate });
 ```
 
 See [`examples/plugin-app.ts`](examples/plugin-app.ts) and [`examples/witness-coeffects.ts`](examples/witness-coeffects.ts) for complete runnable demos.
@@ -169,8 +174,8 @@ src/witness.ts                 Optional Node.js LemmaScript + Dafny Def 8 & Def 
 proofs/src/kernel.dfy          LemmaScript-generated Dafny verified via `lsc gen-check` (0 assumes, 0 axioms)
 proofs/spatiotemporal_laws.dfy Unbounded Dafny proofs of Paper Def 8, Def 46, Thms 43/64/70/71/73 & #353/#421 (109 total VCs)
 specs/spatiotemporal.qnt       Contract-linked 4-fiber + realm-isolation + task + #353 Quint/TLC spec (7 safety invariants)
-specs/bug_*.qnt                3 targeted negative controls (`bug_no_relied_guard`, `bug_353_teardown`, `bug_realm_leak`)
-test/core.test.ts              11 unit, concurrency, generator, #353/#421, EventEmitter, update, replace & `dist/` ESM tests
+specs/bug_*.qnt                4 targeted negative controls (`bug_no_relied_guard`, `bug_353_teardown`, `bug_realm_leak`, `bug_double_teardown`)
+test/core.test.ts              12 unit, concurrency, generator, #353/#421, EventEmitter, update, replace, lifecycle regression & `dist/` ESM tests
 test/mbt.test.ts               Live `runQuintMBT` replaying 60 adversarial Quint traces against real `Context`/`Fiber`
 test/witness.test.ts           Real LemmaScript + Dafny verification of Paper p. 29 taxonomy & pipeline example
 examples/plugin-app.ts         Runnable zero-dependency modular request router / auth pipeline example
@@ -189,12 +194,12 @@ Requires Node.js 24+ for direct TypeScript execution. Formal checks additionally
 
 ```sh
 npm run build            # Strict typecheck + portable (`types: []`) check + emit dist/
-npm run test             # Build dist/ and run core unit & concurrency suite (11 tests)
+npm run test             # Build dist/ and run core unit, concurrency & regression suite (12 tests)
 npm run example:app      # Run zero-dependency modular HTTP/auth pipeline example
-npm run example:witness  # Run Paper p. 29 proof-carrying coeffect witness demo
+npm run example:witness  # Run Paper p. 29 proof-carrying coeffect witness & live execution demo
 npm run verify:dafny     # lsc gen-check + axiom-free check + Dafny (109 VCs, 0 errors)
-npm run verify:quint     # Emit/typecheck contracts + 500-trace Quint sim + 3 negative controls
-npm run verify:tlc       # Exhaustive TLC (1.68M states / 249.5k distinct) + 3 TLC negative controls
+npm run verify:quint     # Emit/typecheck contracts + 500-trace Quint sim + 4 negative controls
+npm run verify:tlc       # Exhaustive TLC + 4 TLC negative controls
 npm run verify:mutate    # Contract mutation testing against specs/spatiotemporal.qnt
 npm run test:mbt         # Live Quint MBT (60 traces against real Context/Fiber)
 npm run test:witness     # Real LemmaScript + Dafny witness gate & example tests

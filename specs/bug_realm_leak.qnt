@@ -32,7 +32,7 @@ module bug_realm_leak {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount + (if (wrongRealm) 1 else 0),
     }
   }

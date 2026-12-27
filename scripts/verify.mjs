@@ -76,6 +76,7 @@ const stages = {
       "specs/bug_no_relied_guard.qnt",
       "specs/bug_353_teardown.qnt",
       "specs/bug_realm_leak.qnt",
+      "specs/bug_double_teardown.qnt",
     ]) {
       run("quint", ["typecheck", spec]);
     }
@@ -119,6 +120,16 @@ const stages = {
       "--max-steps=20",
       "--verbosity=0",
     ]);
+    runExpectViolation("double-teardown-sim", "quint", [
+      "run",
+      "specs/bug_double_teardown.qnt",
+      "--backend=typescript",
+      "--main=bug_double_teardown",
+      "--invariant=SingleTeardownInv",
+      "--max-samples=500",
+      "--max-steps=25",
+      "--verbosity=0",
+    ]);
   },
 
   tlc() {
@@ -146,6 +157,12 @@ const stages = {
       "realm-leak-tlc",
       "node",
       [LQ, "verify", "specs/bug_realm_leak.qnt", "--main=bug_realm_leak", "--invariant=RealmIsolationInv", "--verifier=tlc"],
+      { mode: "tlc" },
+    );
+    runExpectViolation(
+      "double-teardown-tlc",
+      "node",
+      [LQ, "verify", "specs/bug_double_teardown.qnt", "--main=bug_double_teardown", "--invariant=SingleTeardownInv", "--verifier=tlc"],
       { mode: "tlc" },
     );
   },

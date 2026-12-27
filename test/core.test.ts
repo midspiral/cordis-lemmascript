@@ -284,7 +284,9 @@ test("5. Revertible effects: generators, LIFO order, #353 shared teardown, #421 
     };
   });
   await asyncEff.ready;
+  assert.equal(asyncEff.disposed, false);
   await asyncEff();
+  assert.equal(asyncEff.disposed, true);
   assert.deepEqual(asyncLog, ["a1", "a2", "u2", "u1"]);
 
   // 5c. Cordis PR #353 regression: manual dispose in progress -> fiber unload MUST wait for it!
@@ -631,4 +633,149 @@ test("11. Compiled `dist/index.js` plain Node ESM export smoke test", async () =
   await ctx.quiesce();
   assert.equal(seen, "world");
   await ctx.dispose();
+});
+
+test("12. Lifecycle regressions: stale initial validation, cross-version update, disposal on activation, rebind during withdrawal", async () => {
+  // 12a. Stale initial validation must NOT authorize a replacement component
+  {
+    const ctx = new Context();
+    const v1ValidateGate = deferred<string>();
+    const v2SeenConfigs: unknown[] = [];
+
+    const V1 = defineComponent<{}, readonly [], string>({
+      name: "V1",
+      validate: () => v1ValidateGate.promise,
+      apply() {},
+    });
+    const V2 = defineComponent<{}, readonly [], string>({
+      name: "V2",
+      validate: (raw) => {
+        if (raw === "bad-for-v2") throw new Error("v2 rejected config");
+        return `v2:${String(raw)}`;
+      },
+      apply(_c, _d, cfg) {
+        v2SeenConfigs.push(cfg);
+      },
+    });
+
+    const f = ctx.use(V1, "bad-for-v2");
+    await Promise.resolve(); // V1 is now awaiting v1ValidateGate
+    const replaceP = ctx.replace(V1, V2, { rollbackOnFailure: false });
+    v1ValidateGate.resolve("stale-v1-validated"); // resolves AFTER replace bumped epoch!
+    await replaceP;
+
+    assert.equal(f.state, "failed", "V2 must run its own validator and reject bad-for-v2");
+    assert.deepEqual(v2SeenConfigs, [], "V2 must never execute with V1's stale validated config");
+    await ctx.dispose();
+  }
+
+  // 12b. Pending configuration updates from V1 must NOT cross onto replacement V2
+  {
+    const ctx = new Context();
+    const v1UpdateGate = deferred<string>();
+    const v2Updates: unknown[] = [];
+
+    const V1 = defineComponent<{}, readonly [], string>({
+      name: "V1",
+      validate: (raw) => (raw === "slow-v1-update" ? v1UpdateGate.promise : String(raw)),
+      apply() {},
+    });
+    const V2 = defineComponent<{}, readonly [], string>({
+      name: "V2",
+      validate: (raw) => `v2:${String(raw)}`,
+      apply(c, _d, cfg) {
+        v2Updates.push(cfg);
+        c.fiber.onUpdate((next) => {
+          v2Updates.push(`onUpdate:${String(next)}`);
+        });
+      },
+    });
+
+    const f = ctx.use(V1, "init");
+    await f.settle();
+    const pendingUpd = f.update("slow-v1-update");
+    const rep = await ctx.replace(V1, V2);
+    assert.equal(rep.ok, true);
+    await assert.rejects(
+      () => pendingUpd,
+      (err: unknown) => err instanceof CordisError && err.code === "UPDATE_SUPERSEDED",
+    );
+    v1UpdateGate.resolve("leaked-from-v1");
+    await new Promise((r) => setTimeout(r, 10));
+    await ctx.quiesce();
+    assert.deepEqual(v2Updates, ["v2:init"], "V1's pending update must never reach V2");
+    await ctx.dispose();
+  }
+
+  // 12c. Synchronous disposal inside an activation callback must NOT leave a disposed provider active
+  {
+    interface S {
+      svc: string;
+    }
+    const ctx = new Context<S>();
+    let disposedDuringActivation = false;
+
+    const Provider = defineComponent<S>({
+      name: "ephemeral-provider",
+      provides: ["svc"],
+      apply(c) {
+        c.provide("svc", "live");
+      },
+    });
+
+    let pFiber!: ReturnType<typeof ctx.use>;
+    ctx.events.on(ctx, "status", (fiber, _prev, next) => {
+      if (fiber === pFiber && next === "active" && !disposedDuringActivation) {
+        disposedDuringActivation = true;
+        void pFiber.dispose();
+      }
+    });
+
+    pFiber = ctx.use(Provider);
+    await ctx.quiesce();
+    assert.equal(disposedDuringActivation, true);
+    assert.equal(pFiber.isDisposed, true);
+    assert.equal(pFiber.state, "disposed", "Provider disposed during activation callback must NOT stay active");
+    assert.equal(ctx.get("svc"), undefined, "Disposed provider's binding must be withdrawn");
+    await ctx.dispose();
+  }
+
+  // 12d. Attempting to rebind a service while prior binding is withdrawing must NOT strand teardown
+  {
+    interface S {
+      db: string;
+    }
+    const ctx = new Context<S>();
+    const consumerDrainGate = deferred();
+
+    const withdrawDb1 = ctx.provide("db", "db1");
+    const cFiber = ctx.inject(["db"], () => async () => {
+      await consumerDrainGate.promise;
+    });
+    await ctx.quiesce();
+    assert.equal(cFiber.state, "active");
+
+    // Start withdrawing db1 while consumer is still draining
+    const withdrawP = withdrawDb1();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(cFiber.state, "unloading");
+
+    // Rebinding "db" before db1 finishes withdrawing must be rejected (reserving slot)
+    assert.throws(
+      () => ctx.provide("db", "db2"),
+      (err: unknown) => err instanceof CordisError && err.code === "DUPLICATE_PROVISION",
+    );
+
+    // Releasing consumer drain must allow withdrawP to complete promptly (never stranded!)
+    consumerDrainGate.resolve();
+    await withdrawP;
+    assert.equal(ctx.get("db"), undefined);
+
+    // After withdrawal completes, rebinding succeeds cleanly
+    ctx.provide("db", "db2");
+    await ctx.quiesce();
+    assert.equal(ctx.get("db"), "db2");
+    assert.equal(cFiber.state, "active");
+    await ctx.dispose();
+  }
 });

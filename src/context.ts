@@ -707,24 +707,18 @@ export class Fiber<S extends ServiceMap = ServiceMap, T = unknown> {
     this.managedEffects.add(managed);
     // Clean set entry once settled
     const origDispose = managed.dispose;
-    const wrapped = Object.assign(
-      async () => {
-        try {
-          await origDispose();
-        } finally {
-          this.managedEffects.delete(managed);
-        }
-      },
-      {
-        get ready() {
-          return origDispose.ready;
-        },
-        get disposed() {
-          return origDispose.disposed;
-        },
-        label,
-      },
-    ) as AsyncDisposable;
+    const wrapped = (async () => {
+      try {
+        await origDispose();
+      } finally {
+        this.managedEffects.delete(managed);
+      }
+    }) as AsyncDisposable;
+    Object.defineProperties(wrapped, {
+      ready: { get: () => origDispose.ready, enumerable: true },
+      disposed: { get: () => origDispose.disposed, enumerable: true },
+      label: { value: label, enumerable: true },
+    });
     return wrapped;
   }
 
@@ -794,6 +788,13 @@ export class Fiber<S extends ServiceMap = ServiceMap, T = unknown> {
     this.record.failed = false;
     this.failureReason = undefined;
     this.configValidated = false;
+    // Supersede any in-flight/queued config updates from the previous component version
+    for (const upd of this.pendingUpdates.splice(0)) {
+      upd.status = "rejected";
+      upd.reject(
+        new CordisError("UPDATE_SUPERSEDED", `Configuration update superseded by replacement with "${nextComp.name}"`),
+      );
+    }
     this.epoch++;
     this._triggerUnloadOrReload();
     await this.settle();
@@ -958,12 +959,15 @@ export class Fiber<S extends ServiceMap = ServiceMap, T = unknown> {
       await Promise.resolve();
 
       if (this.epoch === loadEpoch && this._canContinueLoadWithChecks() && this.component) {
-        // Validate config if needed
+        // Validate config if needed (guard against stale validation after epoch bump / replace!)
         if (!this.configValidated) {
-          this.validatedConfig = this.component.validate
+          const validated = this.component.validate
             ? await this.component.validate(this.rawConfig)
             : this.rawConfig;
-          this.configValidated = true;
+          if (this.epoch === loadEpoch) {
+            this.validatedConfig = validated;
+            this.configValidated = true;
+          }
         }
 
         if (this.epoch === loadEpoch && this._canContinueLoadWithChecks()) {
@@ -1004,9 +1008,17 @@ export class Fiber<S extends ServiceMap = ServiceMap, T = unknown> {
 
     // Paper Thm 71 Dichotomy: either L-Finish -> ACTIVE, or L-Divert -> UNLOADING
     if (this.epoch === loadEpoch && this._canContinueLoadWithChecks()) {
-      this._setPhase("active");
+      // Clear inertia BEFORE publishing `active` so a synchronous `dispose()` inside a
+      // `"status"` / `"service"` activation callback can immediately enter `_beginUnloading()`.
       this.inertia = undefined;
-      this._maybeStartPendingUpdate();
+      this._setPhase("active");
+      if (this.record.phase === "active" && !this.inertia) {
+        if (this.epoch !== loadEpoch || !this._canStayActiveWithChecks()) {
+          this._beginUnloading();
+        } else {
+          this._maybeStartPendingUpdate();
+        }
+      }
     } else {
       // L-Divert -> UNLOADING (also handles failure rollback per Paper §4.4)
       if (!canDivertLoad(this.store.fibers, this.store.bindings, this.record) && this.epoch === loadEpoch && !this.record.failed) {
@@ -1100,6 +1112,8 @@ export class Fiber<S extends ServiceMap = ServiceMap, T = unknown> {
       const value = this.component?.validate
         ? await this.component.validate(upd.raw)
         : upd.raw;
+      // Drop updates superseded by component replacement or disposal while validating
+      if (!this.pendingUpdates.includes(upd)) return;
       if (this.isDisposed) {
         this._removePendingUpdate(upd);
         upd.reject(new CordisError("DISPOSED", `Fiber "${this.name}" disposed during update validation`));
@@ -1109,6 +1123,7 @@ export class Fiber<S extends ServiceMap = ServiceMap, T = unknown> {
       upd.value = value;
       this._maybeStartPendingUpdate();
     } catch (err) {
+      if (!this.pendingUpdates.includes(upd)) return;
       this._removePendingUpdate(upd);
       upd.status = "rejected";
       upd.reject(err);
@@ -1173,9 +1188,15 @@ export class Fiber<S extends ServiceMap = ServiceMap, T = unknown> {
       this._setPhase("unloading");
       await this._runUnload();
     } else {
-      this._setPhase("active");
       this.inertia = undefined;
-      this._maybeStartPendingUpdate();
+      this._setPhase("active");
+      if (this.record.phase === "active" && !this.inertia) {
+        if (this.epoch !== updEpoch || !this._canStayActiveWithChecks()) {
+          this._beginUnloading();
+        } else {
+          this._maybeStartPendingUpdate();
+        }
+      }
     }
   }
 }
@@ -1297,10 +1318,15 @@ export class Context<S extends ServiceMap = ServiceMap> implements EventSubscrib
     const slot = bindingSlotKey(key, realm);
 
     return this.effect(() => {
-      if (!canProvideBinding(this.store.fibers, this.store.bindings, this.fiber.id, key, realm)) {
+      // Reserve slot while an existing binding is active OR still withdrawing so a rebind
+      // cannot overwrite a withdrawing entry and strand its dependent-drain waiter.
+      if (
+        this.store.bindingEntries.has(slot) ||
+        !canProvideBinding(this.store.fibers, this.store.bindings, this.fiber.id, key, realm)
+      ) {
         throw new CordisError(
           "DUPLICATE_PROVISION",
-          `Service "${key}" is already provided in realm ${realm} (or fiber is not live)`,
+          `Service "${key}" is already provided or withdrawing in realm ${realm} (or fiber is not live)`,
         );
       }
 

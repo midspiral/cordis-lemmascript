@@ -18,7 +18,12 @@
 import { fileURLToPath } from "node:url";
 
 import { Context, defineComponent } from "../src/index.ts";
-import { createWitnessGate, type WitnessCandidate } from "../src/witness.ts";
+import {
+  createVerifiedCoeffectComponent,
+  createWitnessGate,
+  type VerifiedCoeffectRuntime,
+  type WitnessCandidate,
+} from "../src/witness.ts";
 
 // -------------------------------------------------------------------------
 // Candidate 1 (VALID): Tagged-Entry Table (Paper p. 29: commutative!)
@@ -430,33 +435,44 @@ export const AXIOM_SMUGGLER_CANDIDATE: WitnessCandidate = {
   ),
 };
 
-interface RegistryServices {
-  store: { impl: string };
+interface TableState {
+  entries: Array<{ tag: number; val: number }>;
 }
 
-function makeProviderComponent(name: string, witness?: WitnessCandidate) {
-  return Object.assign(
-    defineComponent<RegistryServices>({
-      name,
-      provides: ["store"],
-      apply(ctx) {
-        ctx.provide("store", { impl: name });
-      },
-    }),
-    { witness },
-  );
+interface TableArg {
+  tag: number;
+  val: number;
+}
+
+interface RegistryServices {
+  store: VerifiedCoeffectRuntime<TableState, TableArg>;
 }
 
 export async function runWitnessDemo() {
   const ctx = new Context<RegistryServices>();
-  const v0 = makeProviderComponent("initial-store");
+
+  // Bootstrap initial placeholder store (unverified Gen 0 baseline)
+  const v0 = defineComponent<RegistryServices>({
+    name: "initial-store",
+    provides: ["store"],
+    apply(c) {
+      let state: TableState = { entries: [] };
+      c.provide("store", {
+        id: "initial-store",
+        sourceHash: "bootstrap",
+        getState: () => state,
+        observe: () => -1,
+        apply: (callerCtx) => callerCtx.effect(() => () => {}),
+      });
+    },
+  });
   ctx.use(v0);
   await ctx.quiesce();
 
   const gate = createWitnessGate({ timeLimitSeconds: 20 });
   const results: Array<{ id: string; ok: boolean; stage: string; activeImpl: string; reason?: string }> = [];
 
-  let current = v0;
+  let current: any = v0;
   for (const cand of [
     BROKEN_INVERSE_CANDIDATE,
     BARE_SET_CANDIDATE,
@@ -464,29 +480,61 @@ export async function runWitnessDemo() {
     AXIOM_SMUGGLER_CANDIDATE,
     TAGGED_TABLE_CANDIDATE,
   ]) {
-    const nextComp = makeProviderComponent(cand.id, cand);
+    // Each candidate component binds execution directly to its exact verified `sourceTs`!
+    const nextComp = createVerifiedCoeffectComponent<RegistryServices, "store", TableState, TableArg>({
+      key: "store",
+      candidate: cand,
+      initState: () => ({ entries: [] }),
+    });
     const res = await ctx.replace(current, nextComp, { gate });
     if (res.ok) current = nextComp;
     results.push({
       id: cand.id,
       ok: res.ok,
       stage: res.stage,
-      activeImpl: ctx.get("store")?.impl ?? "none",
+      activeImpl: ctx.get("store")?.id ?? "none",
       reason: res.reason,
     });
   }
 
+  // Now ACTUALLY EXECUTE the admitted verified `tagged-table` operations across two live fibers!
+  const fA = ctx.inject(["store"], (c, deps) => {
+    deps.store.apply(c, { tag: 101, val: 42 });
+  }, "consumer-A");
+  const fB = ctx.inject(["store"], (c, deps) => {
+    deps.store.apply(c, { tag: 202, val: 99 });
+  }, "consumer-B");
+  await ctx.quiesce();
+
+  const liveStore = ctx.get("store")!;
+  const afterBoth = { q101: liveStore.observe(101), q202: liveStore.observe(202), len: liveStore.getState().entries.length };
+
+  // Unload A out-of-order -> runs the EXACT verified `undoOp` from `TAGGED_TABLE_CANDIDATE.sourceTs`!
+  await fA.dispose();
+  const afterUnloadA = { q101: liveStore.observe(101), q202: liveStore.observe(202), len: liveStore.getState().entries.length };
+
+  // Unload B -> recovers exact empty state!
+  await fB.dispose();
+  const afterUnloadB = { q101: liveStore.observe(101), q202: liveStore.observe(202), len: liveStore.getState().entries.length };
+
   await ctx.dispose();
-  return results;
+  return {
+    results,
+    liveExecution: { afterBoth, afterUnloadA, afterUnloadB },
+  };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  runWitnessDemo().then((rows) => {
+  runWitnessDemo().then(({ results, liveExecution }) => {
     console.log("=== cordis-lemmascript — Proof-Carrying Coeffect Witnesses (Paper p. 29) ===\n");
-    for (const r of rows) {
+    for (const r of results) {
       console.log(`- ${r.id.padEnd(25)} ok=${String(r.ok).padEnd(5)} stage=${r.stage.padEnd(14)} active=${r.activeImpl}`);
       if (r.reason) console.log(`    reason: ${r.reason}`);
     }
+    console.log("\nLive execution of admitted verified `tagged-table` module:");
+    console.log("  After Consumer A(101->42) & B(202->99):", JSON.stringify(liveExecution.afterBoth));
+    console.log("  After out-of-order unload of A        :", JSON.stringify(liveExecution.afterUnloadA));
+    console.log("  After unload of B (exact recovery)    :", JSON.stringify(liveExecution.afterUnloadB));
   }).catch((err) => {
     console.error(err);
     process.exit(1);

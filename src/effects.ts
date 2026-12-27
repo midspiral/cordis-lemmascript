@@ -252,15 +252,15 @@ export function createManagedEffect(
 
   ready.catch(() => {});
 
-  const disposeFn = Object.assign(() => triggerDispose(), {
-    get ready() {
-      return ready;
+  const disposeFn = (() => triggerDispose()) as AsyncDisposable;
+  Object.defineProperties(disposeFn, {
+    ready: { get: () => ready, enumerable: true },
+    disposed: {
+      get: () => record.phase === "disposed" || record.phase === "tearing_down",
+      enumerable: true,
     },
-    get disposed() {
-      return record.phase === "disposed" || record.phase === "tearing_down";
-    },
-    label,
-  }) as AsyncDisposable;
+    label: { value: label, enumerable: true },
+  });
 
   return { record, dispose: disposeFn, label };
 }

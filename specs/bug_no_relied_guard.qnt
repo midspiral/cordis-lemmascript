@@ -22,7 +22,7 @@ module bug_no_relied_guard {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied + (if (relied) 1 else 0),
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }

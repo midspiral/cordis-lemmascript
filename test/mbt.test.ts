@@ -1,8 +1,10 @@
 /**
  * Live Model-Based Testing (`runQuintMBT`) driving the REAL `Context` / `Fiber` runtime
- * directly from adversarial Quint traces of `specs/spatiotemporal.qnt` — zero state repair!
+ * directly from adversarial Quint traces of `specs/spatiotemporal.qnt` — zero state repair
+ * and ZERO driver shadow booleans!
  *
- * Verifies live conformance of:
+ * Every projected field in `getState()` is observed strictly from the live runtime
+ * (`ctx.inspectKernel()`, `fiber.isDisposed`, and `disposeFn.disposed`), verifying:
  *   - 3-fiber chain (P1 -> M2 -> C3) in Realm 0 + isolated provider P4 in Realm 1
  *   - Dependent-before-provider unload ordering (Paper Thm 70)
  *   - Live `ctx.require(...)` checks during dependent teardown (Paper Alg 6)
@@ -27,11 +29,22 @@ interface MbtServices {
   api: string;
 }
 
+/**
+ * State projected independently from Quint (`extractSpecState`) and from the real
+ * runtime (`ctx.inspectKernel()` + `fiber.isDisposed` + `disposeFn.disposed`).
+ */
 interface ProjectedState {
-  presentFids: number[];
+  /** Unretired fiber IDs currently live in the kernel registry. */
+  liveUnretiredFids: number[];
+  /** Retired fibers (still tracked until `removeFiber`) observed from `fiber.isDisposed`. */
   retiredFids: number[];
+  /** In-flight pinned task counts observed directly from `ctx.inspectKernel().fibers`. */
   activeTasks: Record<string, number>;
-  effectPhases: Record<string, string>;
+  /** Non-disposed effect IDs observed directly from `ctx.inspectKernel().effects`. */
+  pendingEffectIds: number[];
+  /** Disposed effect IDs observed directly from `disposeFn.disposed` and absence from `k.effects`. */
+  disposedEffectIds: number[];
+  /** All runtime kernel invariants hold at this step. */
   invariantsOk: boolean;
 }
 
@@ -62,23 +75,22 @@ function waitOrAbort(gate: ReturnType<typeof makeGate>, signal: AbortSignal): Pr
 }
 
 interface FiberSlot {
-  fid: number;
-  fiber: Fiber<MbtServices, unknown>;
-  provideGate: ReturnType<typeof makeGate>;
-  finishGate: ReturnType<typeof makeGate>;
+  readonly fid: number;
+  readonly fiber: Fiber<MbtServices, unknown>;
+  readonly provideGate: ReturnType<typeof makeGate>;
+  readonly finishGate: ReturnType<typeof makeGate>;
   taskGate?: ReturnType<typeof makeGate>;
   taskPromise?: Promise<void>;
   disposePromise?: Promise<void>;
-  retiredFlag: boolean;
 }
 
 interface EffectSlot {
-  eid: number;
-  fid: number;
-  disposeFn: AsyncDisposable;
-  teardownGate: ReturnType<typeof makeGate>;
+  readonly eid: number;
+  readonly realEffectId: number;
+  readonly fid: number;
+  readonly disposeFn: AsyncDisposable;
+  readonly teardownGate: ReturnType<typeof makeGate>;
   teardownPromise?: Promise<void>;
-  phase: "armed" | "tearing_down" | "disposed";
 }
 
 async function flushMicrotasks(n = 8) {
@@ -89,9 +101,9 @@ function extractSpecState(s: Record<string, unknown>): ProjectedState {
   const rawFibers = (s.fibers as Array<Record<string, unknown>>) ?? [];
   const rawEffects = (s.effects as Array<Record<string, unknown>>) ?? [];
 
-  const presentFids = rawFibers
+  const liveUnretiredFids = rawFibers
+    .filter((f) => Number(f.id) > 0 && !Boolean(f.retired))
     .map((f) => Number(f.id))
-    .filter((id) => id > 0)
     .sort((a, b) => a - b);
 
   const retiredFids = rawFibers
@@ -106,16 +118,22 @@ function extractSpecState(s: Record<string, unknown>): ProjectedState {
     if (id > 0 && t > 0) activeTasks[String(id)] = t;
   }
 
-  const effectPhases: Record<string, string> = {};
-  for (const e of rawEffects) {
-    effectPhases[String(Number(e.id))] = String(e.phase);
-  }
+  const pendingEffectIds = rawEffects
+    .filter((e) => String(e.phase) !== "disposed")
+    .map((e) => Number(e.id))
+    .sort((a, b) => a - b);
+
+  const disposedEffectIds = rawEffects
+    .filter((e) => String(e.phase) === "disposed")
+    .map((e) => Number(e.id))
+    .sort((a, b) => a - b);
 
   return {
-    presentFids,
+    liveUnretiredFids,
     retiredFids,
     activeTasks,
-    effectPhases,
+    pendingEffectIds,
+    disposedEffectIds,
     invariantsOk: true,
   };
 }
@@ -137,8 +155,11 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
     createDriver() {
       const ctx = new Context<MbtServices>();
       const isoRealm1 = ctx.isolate("db");
+      // Pure ID/handle correlation maps (zero shadow status booleans!)
       const slots = new Map<number, FiberSlot>();
+      const realFiberIdToFid = new Map<number, number>();
       const effects = new Map<number, EffectSlot>();
+      const realEffectIdToEid = new Map<number, number>();
       let nextEffectId = 1;
 
       activeContexts.push(async () => {
@@ -170,7 +191,8 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
               if (m2Slot && p4Slot && f.id === m2Slot.fiber.id) {
                 assert.notEqual(v.providerId, p4Slot.fiber.id, "Realm 0 M2 must never bind to Realm 1 P4");
               }
-              const slot = [...slots.values()].find((sl) => sl.fiber.id === f.id);
+              const fid = realFiberIdToFid.get(f.id);
+              const slot = fid !== undefined ? slots.get(fid) : undefined;
               if (slot && (v.key === "db" || v.key === "api")) {
                 const val = slot.fiber.ctx.require(v.key);
                 assert.equal(typeof val, "string");
@@ -181,22 +203,22 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
           }
         }
 
-        // 2. RCU Task Pinning: open task prevents fiber from leaving installed
-        for (const sl of slots.values()) {
-          if (sl.taskGate && !sl.taskGate.isSettled()) {
-            assert.ok(isInstalledPhase(sl.fiber.state), `Task-pinned fiber #${sl.fid} left installed (${sl.fiber.state})`);
+        // 2. RCU Task Pinning observed directly from `k.fibers`: activeTasks > 0 implies installed
+        for (const f of k.fibers) {
+          if (f.activeTasks > 0) {
+            assert.ok(isInstalledPhase(f.phase), `Task-pinned fiber #${f.id} left installed (${f.phase})`);
           }
         }
 
-        // 3. #353 Effect Teardown Waiting: tearing_down effect prevents fiber from reaching disposed
-        for (const ef of effects.values()) {
-          if (ef.phase === "tearing_down") {
-            const sl = slots.get(ef.fid);
-            if (sl && sl.disposePromise) {
+        // 3. #353 Effect Teardown Waiting observed directly from `k.effects`
+        for (const e of k.effects) {
+          if (e.phase === "tearing_down") {
+            const owner = byId.get(e.fiberId);
+            if (owner) {
               assert.notEqual(
-                sl.fiber.state,
+                owner.phase,
                 "disposed",
-                `#353: fiber #${ef.fid} reached disposed while effect #${ef.eid} was tearing_down`,
+                `#353: fiber #${e.fiberId} reached disposed while effect #${e.id} was tearing_down`,
               );
             }
           }
@@ -269,7 +291,8 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
                 );
               }
 
-              slots.set(fid, { fid, fiber, provideGate, finishGate, retiredFlag: false });
+              slots.set(fid, { fid, fiber, provideGate, finishGate });
+              realFiberIdToFid.set(fiber.id, fid);
               await flushMicrotasks();
               break;
             }
@@ -283,16 +306,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
               break;
             }
 
-            case "finishLoad": {
-              const sl = slots.get(fid);
-              if (sl) {
-                sl.provideGate.resolve();
-                sl.finishGate.resolve();
-                await flushMicrotasks();
-              }
-              break;
-            }
-
+            case "finishLoad":
             case "divertLoad": {
               const sl = slots.get(fid);
               if (sl) {
@@ -306,7 +320,6 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
             case "retireFiber": {
               const sl = slots.get(fid);
               if (sl) {
-                sl.retiredFlag = true;
                 sl.provideGate.resolve();
                 sl.finishGate.resolve();
                 sl.disposePromise = sl.fiber.dispose();
@@ -318,6 +331,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
             case "removeFiber": {
               const sl = slots.get(fid);
               if (sl?.disposePromise) await sl.disposePromise;
+              if (sl) realFiberIdToFid.delete(sl.fiber.id);
               slots.delete(fid);
               await flushMicrotasks();
               break;
@@ -355,13 +369,17 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
                 const disposeFn = sl.fiber.ctx.effect(() => async () => {
                   await tg.promise;
                 }, `mbt-eff-${myEid}`);
+                // Capture the real kernel EffectRecord.id created by `ctx.effect`
+                const kEffs = ctx.inspectKernel().effects;
+                const realEffectId = kEffs[kEffs.length - 1].id;
                 effects.set(myEid, {
                   eid: myEid,
+                  realEffectId,
                   fid,
                   disposeFn,
                   teardownGate: tg,
-                  phase: "armed",
                 });
+                realEffectIdToEid.set(realEffectId, myEid);
                 await flushMicrotasks();
               }
               break;
@@ -369,8 +387,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
 
             case "startEffectTeardown": {
               const ef = effects.get(eid);
-              if (ef && ef.phase === "armed") {
-                ef.phase = "tearing_down";
+              if (ef) {
                 ef.teardownPromise = ef.disposeFn();
                 effectTeardownsExercised++;
                 await flushMicrotasks();
@@ -380,10 +397,9 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
 
             case "completeEffectTeardown": {
               const ef = effects.get(eid);
-              if (ef && ef.phase === "tearing_down") {
+              if (ef) {
                 ef.teardownGate.resolve();
                 if (ef.teardownPromise) await ef.teardownPromise;
-                ef.phase = "disposed";
                 await flushMicrotasks();
               }
               break;
@@ -391,7 +407,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
 
             case "completeUnload": {
               const sl = slots.get(fid);
-              if (sl?.retiredFlag && sl.disposePromise) {
+              if (sl?.fiber.isDisposed && sl.disposePromise) {
                 await sl.disposePromise;
                 assert.equal(sl.fiber.state, "disposed");
               }
@@ -407,23 +423,55 @@ test("Live Quint MBT: 60 adversarial traces of specs/spatiotemporal.qnt against 
           }
         },
 
+        /** Observed strictly from the real `Context` kernel & `Fiber`/`AsyncDisposable` objects. */
         getState(): ProjectedState {
           const invariantsOk = checkRealRuntimeInvariants();
-          const presentFids = [...slots.keys()].sort((a, b) => a - b);
-          const retiredFids = [...slots.values()]
-            .filter((s) => s.retiredFlag)
-            .map((s) => s.fid)
+          const k = ctx.inspectKernel();
+
+          // Live unretired fibers read directly from `ctx.inspectKernel().fibers`
+          const liveUnretiredFids = k.fibers
+            .filter((f) => f.id > 0 && !f.retired && realFiberIdToFid.has(f.id))
+            .map((f) => realFiberIdToFid.get(f.id)!)
             .sort((a, b) => a - b);
+
+          // Retired fibers read directly from `fiber.isDisposed` (may already be GC'd from `k.fibers`)
+          const retiredFids = [...slots.values()]
+            .filter((sl) => sl.fiber.isDisposed)
+            .map((sl) => sl.fid)
+            .sort((a, b) => a - b);
+
+          // Active tasks read directly from `ctx.inspectKernel().fibers`
           const activeTasks: Record<string, number> = {};
-          for (const sl of slots.values()) {
-            const count = sl.fiber._getRecord().activeTasks;
-            if (count > 0) activeTasks[String(sl.fid)] = count;
+          for (const f of k.fibers) {
+            const fid = realFiberIdToFid.get(f.id);
+            if (fid !== undefined && f.activeTasks > 0) {
+              activeTasks[String(fid)] = f.activeTasks;
+            }
           }
-          const effectPhases: Record<string, string> = {};
+
+          // Pending vs. disposed effects read directly from `ctx.inspectKernel().effects` & `disposeFn.disposed`
+          const liveKernelEffectIds = new Set(k.effects.map((e) => e.id));
+          const pendingEffectIds: number[] = [];
+          const disposedEffectIds: number[] = [];
           for (const ef of effects.values()) {
-            effectPhases[String(ef.eid)] = ef.phase;
+            if (liveKernelEffectIds.has(ef.realEffectId)) {
+              pendingEffectIds.push(ef.eid);
+            } else {
+              assert.equal(ef.disposeFn.disposed, true, `Settled effect #${ef.eid} must report disposed=true`);
+              disposedEffectIds.push(ef.eid);
+            }
           }
-          return { presentFids, retiredFids, activeTasks, effectPhases, invariantsOk };
+          pendingEffectIds.sort((a, b) => a - b);
+          disposedEffectIds.sort((a, b) => a - b);
+
+          return {
+            liveUnretiredFids,
+            retiredFids,
+            activeTasks,
+            pendingEffectIds,
+            disposedEffectIds,
+            invariantsOk,
+          };
         },
       };
     },

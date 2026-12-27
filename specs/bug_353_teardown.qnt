@@ -21,7 +21,7 @@ module bug_353_teardown {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect + (if (pendingEff) 1 else 0),
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }

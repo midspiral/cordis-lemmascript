@@ -43,7 +43,7 @@ module spatiotemporal_base {
   var providerUnloadedWhileRelied: int
   var unloadedWithPendingEffect: int
   var unloadedWithActiveTask: int
-  var doubleTeardownCount: int
+  var teardownStarts: int -> int
   var crossRealmBindCount: int
 
   pure def insertFiberSorted(fs: List[FiberRecord], rec: FiberRecord): List[FiberRecord] = {
@@ -109,7 +109,7 @@ module spatiotemporal_base {
     providerUnloadedWhileRelied' = 0,
     unloadedWithPendingEffect' = 0,
     unloadedWithActiveTask' = 0,
-    doubleTeardownCount' = 0,
+    teardownStarts' = Map(),
     crossRealmBindCount' = 0,
   }
 
@@ -126,7 +126,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -143,7 +143,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -160,7 +160,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -184,7 +184,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount + (if (wrongRealm) 1 else 0),
     }
   }
@@ -208,7 +208,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -232,7 +232,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -251,7 +251,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -270,7 +270,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -293,7 +293,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -303,6 +303,7 @@ module spatiotemporal_base {
     val e = getEffect(effects, eid)
     val f = getFiber(fibers, e.fiberId)
     val allowedWhenUnloading = f.phase != "unloading" or canBeginDrainEffects(fibers, f)
+    val prevStarts = if (teardownStarts.keys().contains(eid)) teardownStarts.get(eid) else 0
     all {
       e.id == eid,
       canStartEffectTeardown(e),
@@ -314,7 +315,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts.put(eid, prevStarts + 1),
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -331,7 +332,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -352,7 +353,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -370,7 +371,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied,
       unloadedWithPendingEffect' = unloadedWithPendingEffect,
       unloadedWithActiveTask' = unloadedWithActiveTask,
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -393,7 +394,7 @@ module spatiotemporal_base {
       providerUnloadedWhileRelied' = providerUnloadedWhileRelied + (if (relied) 1 else 0),
       unloadedWithPendingEffect' = unloadedWithPendingEffect + (if (pendingEff) 1 else 0),
       unloadedWithActiveTask' = unloadedWithActiveTask + (if (activeT) 1 else 0),
-      doubleTeardownCount' = doubleTeardownCount,
+      teardownStarts' = teardownStarts,
       crossRealmBindCount' = crossRealmBindCount,
     }
   }
@@ -429,8 +430,9 @@ module spatiotemporal_base {
   // 4. Fixes Cordis #353 & #421: no fiber completes unload with an un-disposed / tearing-down effect
   val NoPrematureEffectUnloadInv = unloadedWithPendingEffect == 0
 
-  // 5. Single teardown execution
-  val SingleTeardownInv = doubleTeardownCount == 0
+  // 5. Single teardown execution: every effect starts teardown at most once (tested by bug_double_teardown.qnt)
+  val SingleTeardownInv =
+    teardownStarts.keys().forall(eid => teardownStarts.get(eid) <= 1)
 
   // 6. Paper Def 24-25 / Cordis Issue #1: isolation realms never cross-bind
   val RealmIsolationInv =

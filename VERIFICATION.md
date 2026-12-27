@@ -35,19 +35,30 @@ Verified by `npm run verify:dafny` (**109 verified, 0 errors, 0 `assume`, 0 axio
 | `specs/bug_no_relied_guard.qnt` (omits `!isReliedUpon`) | **Caught** (`DependentBeforeProviderInv` violated in both Quint sim & TLC) |
 | `specs/bug_353_teardown.qnt` (omits `countPendingEffects == 0`) | **Caught** (`NoPrematureEffectUnloadInv` violated in both Quint sim & TLC) |
 | `specs/bug_realm_leak.qnt` (ignores `realm` on resolve) | **Caught** (`RealmIsolationInv` violated in both Quint sim & TLC) |
+| `specs/bug_double_teardown.qnt` (omits `canStartEffectTeardown`) | **Caught** (`SingleTeardownInv` violated in both Quint sim & TLC via `teardownStarts` map) |
 | `npm run verify:mutate` (`lemmascript-quint mutate`) | **6/29 clauses killed, 0 errors** (kills `!hasBinding`, `allDepsSatisfied`, `!isReliedUpon`, `activeTasks === 0`, `canBeginDrainEffects`, `countPendingEffects === 0`) |
 
 ---
 
 ## 3. Live Model-Based Testing & Runtime Suites
 
-- **Live MBT (`test/mbt.test.ts`):** `runQuintMBT` replays **60 adversarial Quint traces** directly against real `Context` / `Fiber` instances (with real `ctx.use`, `ctx.provide`, `ctx.isolate`, `ctx.effect`, `fiber.task`, and `fiber.dispose`), verifying live Algorithm 6 `ctx.require()` calls, `#353` teardowns, task pinning, and kernel state conformance with zero state repair.
-- **Unit & Concurrency Suite (`test/core.test.ts`):** 11 tests covering reactive `provide`/`inject`, 3-fiber chain teardown, isolation & joined realms, monoidal `intercept`, sync/async generators, `#353`, `#421`, sync-throw idempotency, `EventEmitter` (including duplicate-`next()` guard and monotonic `guard`), `fiber.update()` superseding, `createCoeffect` & `createTaggedRegistry`, transactional `ctx.replace()` rollback, cycle detection, and compiled `dist/index.js` ESM import.
-- **Proof-Carrying Witness Gate (`test/witness.test.ts`):** verifies real LemmaScript + Dafny admission/rejection of all five Paper p. 29 candidates (`tagged-table` ✓ vs. `broken-inverse`, `bare-set-untagged`, `ordered-middleware-chain`, `axiom-smuggler` ✗) plus static audit tests.
+- **Live MBT ([`test/mbt.test.ts`](test/mbt.test.ts)):** `runQuintMBT` replays **60 adversarial Quint traces** directly against real `Context` / `Fiber` instances (with real `ctx.use`, `ctx.provide`, `ctx.isolate`, `ctx.effect`, `fiber.task`, and `fiber.dispose`). Projected state is observed strictly from the live runtime — `liveUnretiredFids`, `activeTasks`, and `pendingEffectIds` from `ctx.inspectKernel()`, `retiredFids` from `fiber.isDisposed`, and `disposedEffectIds` from `disposeFn.disposed` — alongside live Algorithm 6 `ctx.require()` probes and kernel invariant checks. *(Because the real runtime notifies dependents eagerly whereas Quint fires `leaveActive` nondeterministically, intermediate per-fiber lifecycle phases are checked via live invariants rather than forcing lazy Quint scheduling.)*
+- **Unit, Concurrency & Regression Suite ([`test/core.test.ts`](test/core.test.ts)):** 12 tests covering reactive `provide`/`inject`, 3-fiber chain teardown, isolation & joined realms, monoidal `intercept`, sync/async generators, `#353`, `#421`, sync-throw idempotency, `EventEmitter` (including duplicate-`next()` guard and monotonic `guard`), `fiber.update()` superseding, `createCoeffect` & `createTaggedRegistry`, transactional `ctx.replace()` rollback, cycle detection, compiled `dist/index.js` ESM import, and 4 lifecycle regressions (stale initial validation, cross-version pending updates, synchronous disposal during activation callbacks, and rebinding during withdrawal).
+- **Proof-Carrying Witness Gate ([`test/witness.test.ts`](test/witness.test.ts)):** verifies real LemmaScript + Dafny admission/rejection of all five Paper p. 29 candidates (`tagged-table` ✓ vs. `broken-inverse`, `bare-set-untagged`, `ordered-middleware-chain`, `axiom-smuggler` ✗), executes the admitted `tagged-table` TypeScript functions live across two fibers (`applyOp`, `observe`, out-of-order `undoOp`), and tests the gate-bypass guard and static audits.
 
 ---
 
-## 4. Trusted Computing Base (TCB) & Scope Limitations
+## 4. Observational Equivalence Caveat (`createTaggedRegistry.values()`)
+
+A subtle and instructive boundary directly illustrating **Paper Def 31 and p. 29**:
+
+- `proofs/spatiotemporal_laws.dfy` proves Def 8 revertibility and Def 46 commutativity for `tableInsert`/`tableRemove` under **lookup by tag** (`tableHasTag` and `tableLookup`).
+- However, `createTaggedRegistry.values()` exposes entries in **insertion order**. If an application registers two competing handlers `A` and `B` on the same route path and resolves requests via `routes.values().find(...)` (as in [`examples/plugin-app.ts`](examples/plugin-app.ts)), then replacing `A` with a broken version that rolls back re-registers `A` *after* `B` (`[A, B]` → `[B, A]`), changing which handler wins even though rollback succeeded and every tag-lookup theorem held.
+- To preserve dispatch invariance under arbitrary reload/rollback orderings, applications with competing handlers must either enforce **disjoint keys** or resolve ties using **stable handler identities and explicit priorities** rather than registration order.
+
+---
+
+## 5. Trusted Computing Base (TCB) & Scope Limitations
 
 1. **LemmaScript translation and modeling assumptions (`lsc gen` / `lsc gen-check`):** LemmaScript verifies a value-oriented mathematical model (e.g., unbounded `int` and immutable sequences) rather than full ECMAScript/IEEE-754 semantics — see [LemmaScript `MODEL.md`](https://github.com/midspiral/LemmaScript/blob/main/MODEL.md) for the exact discrepancies and ongoing limitations.
 2. **Async glue in `src/context.ts` and `src/effects.ts`:** The pure kernel guards in `src/kernel.ts` are proved in Dafny, while the JavaScript `Promise`/microtask orchestration calling them is checked empirically via Quint/TLC, live `runQuintMBT`, and regression tests.

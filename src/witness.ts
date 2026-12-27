@@ -14,12 +14,16 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { AdmissionGate, AdmissionVerdict } from "./context.ts";
+import type { EffectfulContext } from "./coeffect.ts";
+import { defineComponent, type AdmissionGate, type AdmissionVerdict, type ComponentObject, type ServiceMap } from "./context.ts";
+import type { AsyncDisposable } from "./effects.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "..");
@@ -279,10 +283,136 @@ export function verifyCoeffectWitness(
   }
 }
 
+export interface VerifiedCoeffectExports<S = unknown, A = unknown> {
+  canApply(state: S, arg: A): boolean;
+  applyOp(state: S, arg: A): S;
+  undoOp(state: S, arg: A): S;
+  observe(state: S, query: number): number;
+  distinctOps(x: A, y: A): boolean;
+}
+
+export interface VerifiedCoeffectRuntime<S = unknown, A = unknown> {
+  readonly id: string;
+  readonly sourceHash: string;
+  getState(): S;
+  observe(query: number): number;
+  /**
+   * Execute the exact Dafny-verified `canApply` + `applyOp`, registering the exact
+   * Dafny-verified `undoOp` via `ctx.effect(...)` so fiber unload reverts automatically.
+   */
+  apply(ctx: EffectfulContext, arg: A): AsyncDisposable;
+}
+
+export function hashSourceTs(sourceTs: string): string {
+  return createHash("sha256").update(sourceTs, "utf8").digest("hex");
+}
+
+/**
+ * Strip erasable TypeScript annotations using Node 24+'s built-in `stripTypeScriptTypes`
+ * and dynamically import the exact verified module (zero external dependencies).
+ */
+export async function loadVerifiedCoeffectModule<S = unknown, A = unknown>(
+  sourceTs: string,
+): Promise<VerifiedCoeffectExports<S, A>> {
+  const js = stripTypeScriptTypes(sourceTs, { mode: "strip" });
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(js, "utf8").toString("base64")}`;
+  const mod = (await import(dataUrl)) as Record<string, unknown>;
+  for (const fn of ["canApply", "applyOp", "undoOp", "observe", "distinctOps"] as const) {
+    if (typeof mod[fn] !== "function") {
+      throw new Error(`Verified coeffect module is missing required export "${fn}"`);
+    }
+  }
+  return mod as unknown as VerifiedCoeffectExports<S, A>;
+}
+
+const kVerifiedSourceHash = Symbol("cordis.verifiedSourceHash");
+
+export interface VerifiedCoeffectComponentOptions<
+  Services extends ServiceMap,
+  K extends keyof Services & string,
+  S,
+> {
+  readonly key: K;
+  readonly candidate: WitnessCandidate;
+  readonly initState: () => S;
+  /** Require `createWitnessGate()` to have verified this exact candidate before booting (default `true`). */
+  readonly requireGateApproval?: boolean;
+}
+
+/**
+ * Build a live Cordis component whose `apply(ctx)` loads and executes the **exact**
+ * `candidate.sourceTs` verified by `createWitnessGate()` — binding formal Dafny
+ * verification directly to runtime execution with an immutable source snapshot.
+ */
+export function createVerifiedCoeffectComponent<
+  Services extends ServiceMap,
+  K extends keyof Services & string,
+  S,
+  A,
+>(
+  options: VerifiedCoeffectComponentOptions<Services, K, S>,
+): ComponentObject<Services, readonly [], void, VerifiedCoeffectRuntime<S, A>> & {
+  readonly witness: WitnessCandidate;
+  readonly sourceHash: string;
+} {
+  const frozenCandidate: WitnessCandidate = Object.freeze({
+    id: options.candidate.id,
+    sourceTs: options.candidate.sourceTs,
+    proofDfy: options.candidate.proofDfy,
+  });
+  const sourceHash = hashSourceTs(frozenCandidate.sourceTs);
+  const requireGateApproval = options.requireGateApproval ?? true;
+
+  const comp = defineComponent<Services, readonly [], void, VerifiedCoeffectRuntime<S, A>>({
+    name: frozenCandidate.id,
+    provides: [options.key],
+    async apply(ctx) {
+      if (requireGateApproval && (comp as unknown as Record<symbol, unknown>)[kVerifiedSourceHash] !== sourceHash) {
+        throw new Error(
+          `Refusing to execute unverified coeffect "${frozenCandidate.id}": pass through createWitnessGate() first`,
+        );
+      }
+      const mod = await loadVerifiedCoeffectModule<S, A>(frozenCandidate.sourceTs);
+      let state: S = options.initState();
+
+      const runtime: VerifiedCoeffectRuntime<S, A> = {
+        id: frozenCandidate.id,
+        sourceHash,
+        getState: () => state,
+        observe: (q: number) => mod.observe(state, q),
+        apply(callerCtx: EffectfulContext, arg: A): AsyncDisposable {
+          return callerCtx.effect(() => {
+            if (!mod.canApply(state, arg)) {
+              throw new Error(`Coeffect "${frozenCandidate.id}" precondition canApply failed`);
+            }
+            state = mod.applyOp(state, arg);
+            return () => {
+              state = mod.undoOp(state, arg);
+            };
+          }, `verified-coeffect:${frozenCandidate.id}.apply`);
+        },
+      };
+
+      const disposeProvide = ctx.provide(options.key, runtime as Services[K]);
+      return {
+        value: runtime,
+        dispose: () => disposeProvide(),
+      };
+    },
+  });
+
+  return Object.assign(comp, {
+    witness: frozenCandidate,
+    sourceHash,
+  });
+}
+
 /**
  * Helper adapter returning an `AdmissionGate` suitable for `ctx.replace(oldComp, newComp, { gate })`.
  * Any component carrying a `witness?: WitnessCandidate` property must pass LemmaScript + Dafny
  * verification of Paper Def 8 (revertibility) and Def 46 (commutativity) before activating.
+ * Stamps the verified SHA-256 source hash onto `createVerifiedCoeffectComponent` instances so
+ * runtime execution is bound to the exact verified TypeScript source.
  */
 export function createWitnessGate(
   options: WitnessVerifyOptions = {},
@@ -298,6 +428,9 @@ export function createWitnessGate(
     const res = verifyCoeffectWitness(w, options);
     if (!res.ok) {
       return { ok: false, reason: res.reason ?? `Witness check failed at ${res.stage}` };
+    }
+    if (candidate && (typeof candidate === "object" || typeof candidate === "function")) {
+      (candidate as Record<symbol, unknown>)[kVerifiedSourceHash] = hashSourceTs(w.sourceTs);
     }
     return { ok: true, details: `Verified Def 8 & Def 46 in ${res.elapsedMs}ms` };
   };

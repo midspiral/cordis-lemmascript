@@ -10,7 +10,13 @@ import {
   TAGGED_TABLE_CANDIDATE,
   runWitnessDemo,
 } from "../examples/witness-coeffects.ts";
-import { auditCandidateDfy, auditCandidateTs, verifyCoeffectWitness } from "../src/witness.ts";
+import { Context } from "../src/index.ts";
+import {
+  auditCandidateDfy,
+  auditCandidateTs,
+  createVerifiedCoeffectComponent,
+  verifyCoeffectWitness,
+} from "../src/witness.ts";
 
 test("Witness static audits reject trust escapes, ambient I/O, axioms, and host-symbol redefinition", () => {
   assert.match(auditCandidateTs(`//@ assume\nexport function f() {}`) ?? "", /trust-escape/);
@@ -50,8 +56,8 @@ test("Proof-Carrying Coeffect Witnesses (Paper p. 29 + Def 8 + Def 46) via real 
   assert.equal(vSmuggler.ok, false);
   assert.equal(vSmuggler.stage, "audit_dfy");
 
-  // Full end-to-end `ctx.replace(..., { gate: createWitnessGate() })` demo
-  const rows = await runWitnessDemo();
+  // Full end-to-end `ctx.replace(..., { gate: createWitnessGate() })` demo + live execution!
+  const { results: rows, liveExecution } = await runWitnessDemo();
   assert.equal(rows.length, 5);
   assert.deepEqual(
     rows.map((r) => [r.id, r.ok, r.stage, r.activeImpl]),
@@ -63,6 +69,21 @@ test("Proof-Carrying Coeffect Witnesses (Paper p. 29 + Def 8 + Def 46) via real 
       ["tagged-table", true, "committed", "tagged-table"],
     ],
   );
+  // Confirm the admitted verified TypeScript functions ACTUALLY executed live & reverted cleanly!
+  assert.deepEqual(liveExecution.afterBoth, { q101: 42, q202: 99, len: 2 });
+  assert.deepEqual(liveExecution.afterUnloadA, { q101: -1, q202: 99, len: 1 });
+  assert.deepEqual(liveExecution.afterUnloadB, { q101: -1, q202: -1, len: 0 });
+
+  // Bypass guard: mounting a verified component directly WITHOUT passing `createWitnessGate()` fails!
+  const ctx = new Context<{ store: unknown }>();
+  const unapproved = createVerifiedCoeffectComponent<{ store: unknown }, "store", { entries: [] }, { tag: number; val: number }>({
+    key: "store",
+    candidate: TAGGED_TABLE_CANDIDATE,
+    initState: () => ({ entries: [] }),
+  });
+  const f = ctx.use(unapproved);
+  await assert.rejects(() => f.ready(), /Refusing to execute unverified coeffect/);
+  await ctx.dispose();
 });
 
 test("Modular Request Pipeline example (`examples/plugin-app.ts`) end-to-end", async () => {
