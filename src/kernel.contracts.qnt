@@ -331,10 +331,6 @@ module kernel_contracts {
   pure def findFiberIndex_valid(fibers: List[FiberRecord], id: int): Set[int] =
     (-1).to((fibers.length() - 1)).filter(_r => findFiberIndex_ensures(fibers, id, _r))
 
-  // Contract-backed selector (unique when findFiberIndex's contract is uniquely determining)
-  pure def findFiberIndex(fibers: List[FiberRecord], id: int): int =
-    findFiberIndex_valid(fibers, id).fold(-1, (_acc, _r) => _r)
-
   pure def locateServiceWalk_requires(fibers: List[FiberRecord], bindings: List[BindingRecord], fiberId: int, key: str, realm: int, fuel: int): bool =
     ((fuel >= 0))
 
